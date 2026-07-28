@@ -528,6 +528,8 @@ class W4A16TopKSumCompileResult:
     route_num_experts: int = 0
     route_ids_dtype: torch.dtype = torch.int32
     use_expert_map: bool = False
+    adapter_logical: bool = False
+    logical_route_stride: int = 0
 
 
 @dataclass(frozen=True)
@@ -565,6 +567,7 @@ class W4A16FusedMoeCompileResult:
     trellis_bits: int = 3
     full_rotation: bool = False
     rotation_input_dtype: str = "fp16"
+    adapter_phase: int = 0
 
 
 @dataclass(frozen=True)
@@ -710,9 +713,7 @@ class W4A16GemmKernel:
                 raise ValueError(f"unsupported W4A16 w13_layout {w13_layout!r}")
         elif weight_layout == "trellis3_t256":
             if w13_layout not in _TRELLIS256_W13_LAYOUTS:
-                raise ValueError(
-                    f"unsupported trellis3_t256 w13_layout {w13_layout!r}"
-                )
+                raise ValueError(f"unsupported trellis3_t256 w13_layout {w13_layout!r}")
         else:
             w13_layout = "packed"
             source_n_rotation = 0
@@ -802,8 +803,7 @@ class W4A16GemmKernel:
         self.weight_layout_nf3 = weight_layout == "nf3_2p1"
         self.weight_layout_trellis256 = weight_layout == "trellis3_t256"
         self.weight_layout_trellis256_proj = (
-            self.weight_layout_trellis256
-            and w13_layout == "trellis3_t256_proj"
+            self.weight_layout_trellis256 and w13_layout == "trellis3_t256_proj"
         )
         if self.weight_layout_trellis256_proj and (
             self.size_n % 2 != 0 or (self.size_n // 2) % self.tile_n != 0
@@ -812,9 +812,7 @@ class W4A16GemmKernel:
                 "trellis3_t256_proj requires each FC1 projection to contain "
                 "an integral number of CTA N tiles"
             )
-        self.b_region_variable = (
-            self.weight_layout_nf3 or self.weight_layout_trellis256
-        )
+        self.b_region_variable = self.weight_layout_nf3 or self.weight_layout_trellis256
         self.scale_format = scale_format
         self.scale_format_e8m0_k32 = scale_format == "e8m0_k32"
         # k32 scale cadence (two K16 rows share one scale group). Shared by the
@@ -916,9 +914,7 @@ class W4A16GemmKernel:
             scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=(
-                max(4, self.trellis_bits)
-                if self.weight_layout_trellis256
-                else 4
+                max(4, self.trellis_bits) if self.weight_layout_trellis256 else 4
             ),
         )
 
@@ -942,7 +938,9 @@ class W4A16GemmKernel:
         self.b_unit_bytes = (
             4 * self.trellis_bits
             if self.weight_layout_trellis256
-            else 12 if self.weight_layout_nf3 else 16
+            else 12
+            if self.weight_layout_nf3
+            else 16
         )
         self.b_sh_stage_bytes = self.b_sh_stage * self.b_unit_bytes
         if self.b_region_variable:
@@ -1172,15 +1170,11 @@ class W4A16GemmKernel:
     ):
         a_bf16_flat = cute.make_tensor(
             a_bf16_ptr,
-            layout=cute.make_layout(
-                (active_m * Int32(self.size_k),), stride=(1,)
-            ),
+            layout=cute.make_layout((active_m * Int32(self.size_k),), stride=(1,)),
         )
         a_alt_bf16_flat = cute.make_tensor(
             a_alt_bf16_ptr,
-            layout=cute.make_layout(
-                (active_m * Int32(self.size_k),), stride=(1,)
-            ),
+            layout=cute.make_layout((active_m * Int32(self.size_k),), stride=(1,)),
         )
         c_bf16_flat = cute.make_tensor(
             c_bf16_ptr,
@@ -3072,14 +3066,12 @@ class W4A16GemmKernel:
         w_n = warp_id % Int32(self.tb_n_warps)
         kt_local = Int32(self.b_sh_wr_iters) * warp_row + kk
         b_region = (
-            smem_base
-            + Int32(self.sh_b_off * 16)
-            + pipe * Int32(self.b_sh_stage_bytes)
+            smem_base + Int32(self.sh_b_off * 16) + pipe * Int32(self.b_sh_stage_bytes)
         )
         tile_u32 = 8 * self.trellis_bits
-        base_u32 = (
-            kt_local * Int32(self.cta_n_blocks) + Int32(4) * w_n
-        ) * Int32(tile_u32)
+        base_u32 = (kt_local * Int32(self.cta_n_blocks) + Int32(4) * w_n) * Int32(
+            tile_u32
+        )
         wa = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
         wb = [Uint32(0), Uint32(0), Uint32(0), Uint32(0)]
         if cutlass.const_expr(self.trellis_bits <= 4):
@@ -3114,9 +3106,7 @@ class W4A16GemmKernel:
                 z2 = ld_shared_u32(b_region + (tbase + i2) * Int32(4))
                 stream64 = Uint64(0)
                 if delta == Int32(1):
-                    stream64 = (
-                        (Uint64(z0) << Uint64(32)) | Uint64(z2)
-                    ) >> Uint64(s2)
+                    stream64 = ((Uint64(z0) << Uint64(32)) | Uint64(z2)) >> Uint64(s2)
                 else:
                     lower64 = (Uint64(z1) << Uint64(32)) | Uint64(z2)
                     stream64 = (lower64 >> Uint64(s2)) | (
@@ -3459,9 +3449,7 @@ class W4A16GemmKernel:
                 # The selected source still lands in the one existing A SMEM
                 # stage, so this adds neither shared memory nor MMA work.
                 if output_n_tile >= Int32(self.n_tiles // 2):
-                    a_src = get_ptr_as_int64(
-                        a_alt_bf16_flat, a_int4 * Int32(8)
-                    )
+                    a_src = get_ptr_as_int64(a_alt_bf16_flat, a_int4 * Int32(8))
             if cutlass.const_expr(self.has_k_tile_tail):
                 a_k_int4 = tile_idx * Int32(self.a_gl_rd_delta_o) + a_gl_rd_col0
                 if row < block_valid_rows and a_k_int4 < a_gl_stride:
@@ -3497,12 +3485,8 @@ class W4A16GemmKernel:
                 if cutlass.const_expr(self.weight_layout_trellis256_proj):
                     t256_half_n16 = t256_n16 // 2
                     t256_out_n16 = output_n_tile * Int32(self.cta_n_blocks)
-                    t256_proj = (
-                        t256_out_n16 >= Int32(t256_half_n16)
-                    ).to(Int32)
-                    t256_local_n16 = (
-                        t256_out_n16 - t256_proj * Int32(t256_half_n16)
-                    )
+                    t256_proj = (t256_out_n16 >= Int32(t256_half_n16)).to(Int32)
+                    t256_local_n16 = t256_out_n16 - t256_proj * Int32(t256_half_n16)
                     t256_proj_expert_u32 = (
                         (self.size_k // 16) * t256_half_n16 * t256_tile_u32
                     )
@@ -3520,7 +3504,8 @@ class W4A16GemmKernel:
                         Int64(t256_expert_u32) * Int64(expert_idx)
                         + (Int64(tile_idx) * Int64(self.cta_k_blocks) + Int64(t256_kt))
                         * Int64(t256_n16 * t256_tile_u32)
-                        + Int64(output_n_tile) * Int64(self.cta_n_blocks * t256_tile_u32)
+                        + Int64(output_n_tile)
+                        * Int64(self.cta_n_blocks * t256_tile_u32)
                         + Int64(t256_in_kt) * Int64(4)
                     )
                 cp_async4_shared_global_pred(
@@ -4613,6 +4598,7 @@ class W4A16FusedMoeKernel:
         intermediate_rotation: bool = False,
         full_rotation: bool = False,
         rotation_input_dtype: str = "fp16",
+        adapter_phase: int = 0,
     ):
         activation = normalize_moe_activation(activation)
         is_gated = validate_activation(activation)
@@ -4630,9 +4616,7 @@ class W4A16FusedMoeKernel:
                 raise ValueError(f"unsupported W4A16 w13_layout {w13_layout!r}")
         elif weight_layout == "trellis3_t256":
             if w13_layout not in _TRELLIS256_W13_LAYOUTS:
-                raise ValueError(
-                    f"unsupported trellis3_t256 w13_layout {w13_layout!r}"
-                )
+                raise ValueError(f"unsupported trellis3_t256 w13_layout {w13_layout!r}")
         else:
             w13_layout = "packed"
         self.tc_decode_fused_sum = bool(tc_decode_fused_sum)
@@ -4697,6 +4681,12 @@ class W4A16FusedMoeKernel:
                 )
         self.full_rotation = bool(full_rotation)
         self.rotation_input_dtype = str(rotation_input_dtype)
+        self.adapter_phase = int(adapter_phase)
+        if self.adapter_phase not in (0, 1, 2):
+            raise ValueError(
+                f"adapter_phase must be 0 (legacy), 1 (FC1), or 2 (FC2), "
+                f"got {self.adapter_phase}"
+            )
         self.rotation_input_is_fp16 = self.rotation_input_dtype == "fp16"
         if self.full_rotation:
             if not self.intermediate_rotation:
@@ -4704,9 +4694,7 @@ class W4A16FusedMoeKernel:
             if element_dtype != "fp16":
                 raise ValueError("full_rotation requires fp16 GEMM operands")
             if self.rotation_input_dtype not in {"bf16", "fp16"}:
-                raise ValueError(
-                    "full_rotation input dtype must be 'bf16' or 'fp16'"
-                )
+                raise ValueError("full_rotation input dtype must be 'bf16' or 'fp16'")
             if self.direct_topk_routes or self.tc_decode_fused_sum:
                 raise ValueError(
                     "full_rotation requires the route-packed non-TC-decode path"
@@ -4717,6 +4705,22 @@ class W4A16FusedMoeKernel:
                 )
             if int(hidden_size) % 128 != 0:
                 raise ValueError("full_rotation requires hidden_size % 128 == 0")
+        if self.adapter_phase:
+            if not self.full_rotation:
+                raise ValueError("adapter phases require full_rotation")
+            if self.rotation_input_dtype != "bf16":
+                raise ValueError("adapter phases require BF16 caller activations")
+            if self.activation != "silu" or not self.activation_is_gated:
+                raise ValueError("adapter phases require gated silu")
+            if self.collect_activation_amax:
+                raise ValueError("adapter phases do not support activation amax")
+            if self.zero_fc2_output:
+                raise ValueError("adapter phases do not support zero_fc2_output")
+        self.logical_stride = max(2 * int(intermediate_size), int(hidden_size))
+        if self.adapter_phase == 1:
+            self.logical_stride = 2 * int(intermediate_size)
+        elif self.adapter_phase == 2:
+            self.logical_stride = int(hidden_size)
         self.dual_a = bool(
             self.intermediate_rotation
             and weight_layout == "trellis3_t256"
@@ -4767,9 +4771,7 @@ class W4A16FusedMoeKernel:
             element_dtype=element_dtype,
             weight_layout=weight_layout,
             scale_format=scale_format,
-            w13_layout=(
-                "packed" if weight_layout == "trellis3_t256" else w13_layout
-            ),
+            w13_layout=("packed" if weight_layout == "trellis3_t256" else w13_layout),
             trellis_bits=self.trellis_bits,
             single_token_route_fast_path=size_m == 1 and not self.direct_topk_routes,
             direct_topk_routes=self.direct_topk_routes,
@@ -4817,6 +4819,7 @@ class W4A16FusedMoeKernel:
             self.dual_a,
             self.full_rotation,
             self.rotation_input_dtype,
+            self.adapter_phase,
             self.fc1.__cache_key__,
             self.fc2.__cache_key__,
             self.cta_threads,
@@ -4829,6 +4832,10 @@ class W4A16FusedMoeKernel:
     def _cast_elem(self, x: cutlass.Float32):
         if cutlass.const_expr(self.is_fp16):
             return cutlass.Float16(x)
+        return cutlass.BFloat16(x)
+
+    @cute.jit
+    def _cast_logical(self, x: cutlass.Float32):
         return cutlass.BFloat16(x)
 
     @cute.jit
@@ -4865,6 +4872,7 @@ class W4A16FusedMoeKernel:
         w2_global_scale: cute.Tensor,
         packed_route_indices: cute.Tensor,
         block_expert_ids: cute.Tensor,
+        output_expert_ids: cute.Tensor,
         packed_route_count: cute.Tensor,
         activation_amax_flat: cute.Tensor,
         layer_idx: cutlass.Int32,
@@ -4875,6 +4883,9 @@ class W4A16FusedMoeKernel:
         rot_scales_flat: cute.Tensor,
         suh_gate_flat: cute.Tensor,
         suh_up_flat: cute.Tensor,
+        svh_down_flat: cute.Tensor,
+        logical_activation_ptr: cute.Pointer,
+        logical_io_ptr: cute.Pointer,
         active_m: cutlass.Int32,
         grid_x: cutlass.Int32,
         stream: cuda.CUstream,
@@ -4884,25 +4895,32 @@ class W4A16FusedMoeKernel:
             a_rows = active_m * Int32(self.top_k)
         a_bf16_flat = cute.make_tensor(
             a_bf16_ptr,
-            layout=cute.make_layout(
-                (a_rows * Int32(self.hidden_size),), stride=(1,)
-            ),
+            layout=cute.make_layout((a_rows * Int32(self.hidden_size),), stride=(1,)),
         )
         a_alt_bf16_flat = cute.make_tensor(
             a_alt_bf16_ptr,
-            layout=cute.make_layout(
-                (a_rows * Int32(self.hidden_size),), stride=(1,)
-            ),
+            layout=cute.make_layout((a_rows * Int32(self.hidden_size),), stride=(1,)),
         )
         rotation_input_flat = cute.make_tensor(
             rotation_input_ptr,
-            layout=cute.make_layout(
-                (active_m * Int32(self.hidden_size),), stride=(1,)
-            ),
+            layout=cute.make_layout((active_m * Int32(self.hidden_size),), stride=(1,)),
         )
         topk_weights_flat = cute.make_tensor(
             topk_weights_ptr,
             layout=cute.make_layout((active_m * Int32(self.top_k),), stride=(1,)),
+        )
+        logical_rows = active_m * Int32(self.top_k)
+        logical_activation_flat = cute.make_tensor(
+            logical_activation_ptr,
+            layout=cute.make_layout(
+                (logical_rows * Int32(self.intermediate_size),), stride=(1,)
+            ),
+        )
+        logical_io_flat = cute.make_tensor(
+            logical_io_ptr,
+            layout=cute.make_layout(
+                (logical_rows * Int32(self.logical_stride),), stride=(1,)
+            ),
         )
         grid = (grid_x, 1, 1)
         self.kernel(
@@ -4920,6 +4938,7 @@ class W4A16FusedMoeKernel:
             w2_global_scale,
             packed_route_indices,
             block_expert_ids,
+            output_expert_ids,
             packed_route_count,
             activation_amax_flat,
             layer_idx,
@@ -4930,6 +4949,9 @@ class W4A16FusedMoeKernel:
             rot_scales_flat,
             suh_gate_flat,
             suh_up_flat,
+            svh_down_flat,
+            logical_activation_flat,
+            logical_io_flat,
             active_m,
         ).launch(
             grid=grid,
@@ -4960,6 +4982,7 @@ class W4A16FusedMoeKernel:
         w2_global_scale: cute.Tensor,
         packed_route_indices: cute.Tensor,
         block_expert_ids: cute.Tensor,
+        output_expert_ids: cute.Tensor,
         packed_route_count: cute.Tensor,
         activation_amax_flat: cute.Tensor,
         layer_idx: cutlass.Int32,
@@ -4970,6 +4993,9 @@ class W4A16FusedMoeKernel:
         rot_scales_flat: cute.Tensor,
         suh_gate_flat: cute.Tensor,
         suh_up_flat: cute.Tensor,
+        svh_down_flat: cute.Tensor,
+        logical_activation_flat: cute.Tensor,
+        logical_io_flat: cute.Tensor,
         active_m: cutlass.Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
@@ -5006,6 +5032,7 @@ class W4A16FusedMoeKernel:
             w2_global_scale,
             packed_route_indices,
             block_expert_ids,
+            output_expert_ids,
             packed_route_count,
             activation_amax_flat,
             layer_idx,
@@ -5016,6 +5043,9 @@ class W4A16FusedMoeKernel:
             rot_scales_flat,
             suh_gate_flat,
             suh_up_flat,
+            svh_down_flat,
+            logical_activation_flat,
+            logical_io_flat,
             smem_base,
             tid,
             cta,
@@ -5040,6 +5070,7 @@ class W4A16FusedMoeKernel:
         w2_global_scale: cute.Tensor,
         packed_route_indices: cute.Tensor,
         block_expert_ids: cute.Tensor,
+        output_expert_ids: cute.Tensor,
         packed_route_count: cute.Tensor,
         activation_amax_flat: cute.Tensor,
         layer_idx: cutlass.Int32,
@@ -5050,6 +5081,9 @@ class W4A16FusedMoeKernel:
         rot_scales_flat: cute.Tensor,
         suh_gate_flat: cute.Tensor,
         suh_up_flat: cute.Tensor,
+        svh_down_flat: cute.Tensor,
+        logical_activation_flat: cute.Tensor,
+        logical_io_flat: cute.Tensor,
         smem_base: Int32,
         tid: Int32,
         cta: Int32,
@@ -5063,6 +5097,109 @@ class W4A16FusedMoeKernel:
         # barrier, FC2. The emit hooks delegate per-tile expert resolution and
         # dispatch (used by the hybrid route map); None keeps the single-tier
         # resolution inside _run_persistent_gemm.
+        if cutlass.const_expr(self.adapter_phase == 1):
+            self._zero_adapter_logical(logical_io_flat, tid, cta, grid_x, active_m)
+            self._run_input_rotation(
+                rotation_input_flat,
+                a_bf16_flat,
+                a_alt_bf16_flat,
+                suh_gate_flat,
+                suh_up_flat,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                tid,
+                cta,
+                grid_x,
+                active_m,
+            )
+            self._grid_barrier(locks_i32_flat, tid, grid_x)
+            self.fc1._run_persistent_gemm(
+                a_bf16_flat,
+                a_alt_bf16_flat,
+                w13_i32_flat,
+                fc1_bf16_flat,
+                w13_scales_i32_flat,
+                w13_global_scale,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                topk_weights_flat,
+                fc1_c_tmp_f32_flat,
+                locks_i32_flat,
+                smem_base,
+                tid,
+                cta,
+                grid_x,
+                active_m,
+                fc1_emit_tile,
+            )
+            self._grid_barrier(locks_i32_flat, tid, grid_x)
+            self._run_fc1_adapter_epilogue(
+                fc1_bf16_flat,
+                logical_io_flat,
+                rot_scales_flat,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                tid,
+                cta,
+                grid_x,
+                active_m,
+            )
+            return
+
+        if cutlass.const_expr(self.adapter_phase == 2):
+            self._zero_adapter_logical(logical_io_flat, tid, cta, grid_x, active_m)
+            self._run_down_input_rotation(
+                logical_activation_flat,
+                activated_bf16_flat,
+                rot_scales_flat,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                tid,
+                cta,
+                grid_x,
+                active_m,
+            )
+            self._grid_barrier(locks_i32_flat, tid, grid_x)
+            self.fc2._run_persistent_gemm(
+                activated_bf16_flat,
+                activated_bf16_flat,
+                w2_i32_flat,
+                fc2_bf16_flat,
+                w2_scales_i32_flat,
+                w2_global_scale,
+                packed_route_indices,
+                block_expert_ids,
+                packed_route_count,
+                topk_weights_flat,
+                fc2_c_tmp_f32_flat,
+                locks_i32_flat,
+                smem_base,
+                tid,
+                cta,
+                grid_x,
+                active_m * Int32(self.top_k),
+                fc2_emit_tile,
+            )
+            self._grid_barrier(locks_i32_flat, tid, grid_x)
+            self._run_fc2_adapter_epilogue(
+                fc2_bf16_flat,
+                logical_io_flat,
+                svh_down_flat,
+                packed_route_indices,
+                block_expert_ids,
+                output_expert_ids,
+                packed_route_count,
+                tid,
+                cta,
+                grid_x,
+                active_m,
+            )
+            return
+
         if cutlass.const_expr(self.full_rotation):
             self._run_input_rotation(
                 rotation_input_flat,
@@ -5216,6 +5353,229 @@ class W4A16FusedMoeKernel:
         )
 
     @cute.jit
+    def _zero_adapter_logical(
+        self,
+        logical_io_flat: cute.Tensor,
+        tid: Int32,
+        cta: Int32,
+        grid_x: Int32,
+        active_m: cutlass.Int32,
+    ):
+        cols = Int32(self.hidden_size)
+        if cutlass.const_expr(self.adapter_phase == 1):
+            cols = Int32(self.fc1_cols)
+        idx = cta * Int32(self.cta_threads) + tid
+        stride = grid_x * Int32(self.cta_threads)
+        total = active_m * Int32(self.top_k) * cols
+        zero = self._cast_logical(cutlass.Float32(0.0))
+        while idx < total:
+            row = idx // cols
+            col = idx - row * cols
+            logical_io_flat[row * Int32(self.logical_stride) + col] = zero
+            idx += stride
+
+    @cute.jit
+    def _run_fc1_adapter_epilogue(
+        self,
+        fc1_flat: cute.Tensor,
+        logical_io_flat: cute.Tensor,
+        rot_scales_flat: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        tid: Int32,
+        cta: Int32,
+        grid_x: Int32,
+        active_m: cutlass.Int32,
+    ):
+        lane = tid & Int32(31)
+        warp_in_cta = tid >> Int32(5)
+        warps_per_cta = Int32(self.cta_threads // 32)
+        nblk = Int32(self.intermediate_size // 128)
+        live_routes = active_m * Int32(self.top_k)
+        route_count = packed_route_count[Int32(0)].to(Int32)
+        isz = Int32(self.intermediate_size)
+        fc1_cols = Int32(self.fc1_cols)
+        rot_row = Int32(3 * self.intermediate_size)
+        gwarp = cta * warps_per_cta + warp_in_cta
+        gw_stride = grid_x * warps_per_cta
+        total_units = route_count * nblk
+        elem = lane * Int32(4)
+        unit = gwarp
+        while unit < total_units:
+            route_pos = unit // nblk
+            blk = unit - route_pos * nblk
+            row = packed_route_indices[route_pos].to(Int32)
+            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
+            if (
+                row >= Int32(0)
+                and row < live_routes
+                and expert >= Int32(0)
+                and expert < Int32(self.num_experts)
+            ):
+                col0 = blk * Int32(128) + elem
+                gate_base = row * fc1_cols + col0
+                up_base = gate_base + isz
+                scale_base = expert * rot_row + col0
+                g0 = fc1_flat[gate_base + Int32(0)].to(cutlass.Float32)
+                g1 = fc1_flat[gate_base + Int32(1)].to(cutlass.Float32)
+                g2 = fc1_flat[gate_base + Int32(2)].to(cutlass.Float32)
+                g3 = fc1_flat[gate_base + Int32(3)].to(cutlass.Float32)
+                u0 = fc1_flat[up_base + Int32(0)].to(cutlass.Float32)
+                u1 = fc1_flat[up_base + Int32(1)].to(cutlass.Float32)
+                u2 = fc1_flat[up_base + Int32(2)].to(cutlass.Float32)
+                u3 = fc1_flat[up_base + Int32(3)].to(cutlass.Float32)
+                gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
+                uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                sg0 = rot_scales_flat[scale_base + Int32(0)].to(cutlass.Float32)
+                sg1 = rot_scales_flat[scale_base + Int32(1)].to(cutlass.Float32)
+                sg2 = rot_scales_flat[scale_base + Int32(2)].to(cutlass.Float32)
+                sg3 = rot_scales_flat[scale_base + Int32(3)].to(cutlass.Float32)
+                su0 = rot_scales_flat[scale_base + isz + Int32(0)].to(cutlass.Float32)
+                su1 = rot_scales_flat[scale_base + isz + Int32(1)].to(cutlass.Float32)
+                su2 = rot_scales_flat[scale_base + isz + Int32(2)].to(cutlass.Float32)
+                su3 = rot_scales_flat[scale_base + isz + Int32(3)].to(cutlass.Float32)
+                out_base = row * Int32(self.logical_stride) + col0
+                logical_io_flat[out_base + Int32(0)] = self._cast_logical(gh0 * sg0)
+                logical_io_flat[out_base + Int32(1)] = self._cast_logical(gh1 * sg1)
+                logical_io_flat[out_base + Int32(2)] = self._cast_logical(gh2 * sg2)
+                logical_io_flat[out_base + Int32(3)] = self._cast_logical(gh3 * sg3)
+                out_up = out_base + isz
+                logical_io_flat[out_up + Int32(0)] = self._cast_logical(uh0 * su0)
+                logical_io_flat[out_up + Int32(1)] = self._cast_logical(uh1 * su1)
+                logical_io_flat[out_up + Int32(2)] = self._cast_logical(uh2 * su2)
+                logical_io_flat[out_up + Int32(3)] = self._cast_logical(uh3 * su3)
+            unit += gw_stride
+
+    @cute.jit
+    def _run_down_input_rotation(
+        self,
+        logical_activation_flat: cute.Tensor,
+        transformed_activation_flat: cute.Tensor,
+        rot_scales_flat: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        tid: Int32,
+        cta: Int32,
+        grid_x: Int32,
+        active_m: cutlass.Int32,
+    ):
+        # One warp exclusively owns one (route, H128 block). Every lane loads
+        # all four BF16 source values before the warp-wide butterfly starts,
+        # and no FP16 store occurs until the complete H128 result is in
+        # registers. The low-level transform is alias-safe, but the staged API
+        # supplies distinct storage so logical BF16 activation remains live for
+        # the caller's W2 LoRA after base FC2.
+        lane = tid & Int32(31)
+        warp_in_cta = tid >> Int32(5)
+        warps_per_cta = Int32(self.cta_threads // 32)
+        nblk = Int32(self.intermediate_size // 128)
+        live_routes = active_m * Int32(self.top_k)
+        route_count = packed_route_count[Int32(0)].to(Int32)
+        isz = Int32(self.intermediate_size)
+        rot_row = Int32(3 * self.intermediate_size)
+        gwarp = cta * warps_per_cta + warp_in_cta
+        gw_stride = grid_x * warps_per_cta
+        total_units = route_count * nblk
+        elem = lane * Int32(4)
+        unit = gwarp
+        while unit < total_units:
+            route_pos = unit // nblk
+            blk = unit - route_pos * nblk
+            row = packed_route_indices[route_pos].to(Int32)
+            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
+            if (
+                row >= Int32(0)
+                and row < live_routes
+                and expert >= Int32(0)
+                and expert < Int32(self.num_experts)
+            ):
+                col0 = blk * Int32(128) + elem
+                base = row * isz + col0
+                scale_base = expert * rot_row + Int32(2 * self.intermediate_size) + col0
+                v0 = logical_activation_flat[base + Int32(0)].to(cutlass.Float32)
+                v1 = logical_activation_flat[base + Int32(1)].to(cutlass.Float32)
+                v2 = logical_activation_flat[base + Int32(2)].to(cutlass.Float32)
+                v3 = logical_activation_flat[base + Int32(3)].to(cutlass.Float32)
+                s0 = rot_scales_flat[scale_base + Int32(0)].to(cutlass.Float32)
+                s1 = rot_scales_flat[scale_base + Int32(1)].to(cutlass.Float32)
+                s2 = rot_scales_flat[scale_base + Int32(2)].to(cutlass.Float32)
+                s3 = rot_scales_flat[scale_base + Int32(3)].to(cutlass.Float32)
+                p0 = cutlass.Float16(v0 * s0).to(cutlass.Float32)
+                p1 = cutlass.Float16(v1 * s1).to(cutlass.Float32)
+                p2 = cutlass.Float16(v2 * s2).to(cutlass.Float32)
+                p3 = cutlass.Float16(v3 * s3).to(cutlass.Float32)
+                h0, h1, h2, h3 = self._had128_quad(p0, p1, p2, p3, lane)
+                transformed_activation_flat[base + Int32(0)] = cutlass.Float16(h0)
+                transformed_activation_flat[base + Int32(1)] = cutlass.Float16(h1)
+                transformed_activation_flat[base + Int32(2)] = cutlass.Float16(h2)
+                transformed_activation_flat[base + Int32(3)] = cutlass.Float16(h3)
+            unit += gw_stride
+
+    @cute.jit
+    def _run_fc2_adapter_epilogue(
+        self,
+        fc2_flat: cute.Tensor,
+        logical_io_flat: cute.Tensor,
+        svh_down_flat: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        output_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        tid: Int32,
+        cta: Int32,
+        grid_x: Int32,
+        active_m: cutlass.Int32,
+    ):
+        lane = tid & Int32(31)
+        warp_in_cta = tid >> Int32(5)
+        warps_per_cta = Int32(self.cta_threads // 32)
+        nblk = Int32(self.hidden_size // 128)
+        live_routes = active_m * Int32(self.top_k)
+        route_count = packed_route_count[Int32(0)].to(Int32)
+        hsz = Int32(self.hidden_size)
+        gwarp = cta * warps_per_cta + warp_in_cta
+        gw_stride = grid_x * warps_per_cta
+        total_units = route_count * nblk
+        elem = lane * Int32(4)
+        unit = gwarp
+        while unit < total_units:
+            route_pos = unit // nblk
+            blk = unit - route_pos * nblk
+            row = packed_route_indices[route_pos].to(Int32)
+            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
+            output_expert = Int32(-1)
+            if row >= Int32(0) and row < live_routes:
+                output_expert = output_expert_ids[row].to(Int32)
+            if (
+                row >= Int32(0)
+                and row < live_routes
+                and expert >= Int32(0)
+                and expert < Int32(self.num_experts)
+                and output_expert >= Int32(0)
+                and output_expert < Int32(self.num_experts)
+            ):
+                col0 = blk * Int32(128) + elem
+                base = row * hsz + col0
+                v0 = fc2_flat[base + Int32(0)].to(cutlass.Float32)
+                v1 = fc2_flat[base + Int32(1)].to(cutlass.Float32)
+                v2 = fc2_flat[base + Int32(2)].to(cutlass.Float32)
+                v3 = fc2_flat[base + Int32(3)].to(cutlass.Float32)
+                h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
+                scale_base = output_expert * hsz + col0
+                s0 = svh_down_flat[scale_base + Int32(0)].to(cutlass.Float32)
+                s1 = svh_down_flat[scale_base + Int32(1)].to(cutlass.Float32)
+                s2 = svh_down_flat[scale_base + Int32(2)].to(cutlass.Float32)
+                s3 = svh_down_flat[scale_base + Int32(3)].to(cutlass.Float32)
+                out_base = row * Int32(self.logical_stride) + col0
+                logical_io_flat[out_base + Int32(0)] = self._cast_logical(h0 * s0)
+                logical_io_flat[out_base + Int32(1)] = self._cast_logical(h1 * s1)
+                logical_io_flat[out_base + Int32(2)] = self._cast_logical(h2 * s2)
+                logical_io_flat[out_base + Int32(3)] = self._cast_logical(h3 * s3)
+            unit += gw_stride
+
+    @cute.jit
     def _grid_barrier(
         self,
         locks_i32_flat: cute.Tensor,
@@ -5275,10 +5635,13 @@ class W4A16FusedMoeKernel:
             route_pos = unit // nblk
             blk = unit - route_pos * nblk
             route = packed_route_indices[route_pos].to(Int32)
-            expert = block_expert_ids[
-                route_pos // Int32(self.moe_block_size)
-            ].to(Int32)
-            if route >= Int32(0) and route < live_routes and expert >= Int32(0):
+            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
+            if (
+                route >= Int32(0)
+                and route < live_routes
+                and expert >= Int32(0)
+                and expert < Int32(self.num_experts)
+            ):
                 token = route // Int32(self.top_k)
                 col0 = blk * Int32(128) + elem
                 x_base = token * Int32(self.hidden_size) + col0
@@ -5362,9 +5725,7 @@ class W4A16FusedMoeKernel:
             route_pos = unit // nblk
             blk = unit - route_pos * nblk
             row = packed_route_indices[route_pos].to(Int32)
-            expert = block_expert_ids[
-                route_pos // Int32(self.moe_block_size)
-            ].to(Int32)
+            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
             if row >= Int32(0) and row < live_routes and expert >= Int32(0):
                 col0 = blk * Int32(128) + elem
                 g_base = row * fc1_cols + col0
@@ -6171,6 +6532,9 @@ class W4A16FusedMoeHybridKernel:
             global_topk_ids_i32_flat,
             global_topk_ids_i32_flat,
             global_topk_ids_i32_flat,
+            global_topk_ids_i32_flat,
+            global_topk_ids_i32_flat,
+            global_topk_ids_i32_flat,
             smem_base,
             tid,
             cta,
@@ -6330,6 +6694,8 @@ class W4A16TopKSumKernel:
         num_experts: int = 0,
         route_num_experts: int = 0,
         use_expert_map: bool = False,
+        adapter_logical: bool = False,
+        logical_route_stride: int = 0,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -6343,11 +6709,33 @@ class W4A16TopKSumKernel:
         self.num_experts = int(num_experts)
         self.route_num_experts = int(route_num_experts)
         self.use_expert_map = bool(use_expert_map)
+        self.adapter_logical = bool(adapter_logical)
+        self.logical_route_stride = (
+            int(logical_route_stride)
+            if int(logical_route_stride) > 0
+            else self.hidden_size
+        )
+        if self.adapter_logical:
+            if self.full_rotation:
+                raise ValueError("adapter-logical and full-rotation sums are exclusive")
+            if self.element_dtype != "bf16":
+                raise ValueError("adapter-logical top-k sum requires BF16 route values")
+            if self.num_experts <= 0:
+                raise ValueError("adapter-logical top-k sum requires num_experts > 0")
+            if self.logical_route_stride < self.hidden_size:
+                raise ValueError(
+                    "logical_route_stride must be at least hidden_size, got "
+                    f"{self.logical_route_stride} < {self.hidden_size}"
+                )
+            if self.use_expert_map and self.route_num_experts <= 0:
+                raise ValueError("expert-map top-k sum requires route_num_experts > 0")
         if self.full_rotation:
             if self.element_dtype != "fp16":
                 raise ValueError("full-rotation top-k sum requires fp16 route values")
             if self.hidden_size % 128 != 0:
-                raise ValueError("full-rotation top-k sum requires hidden_size % 128 == 0")
+                raise ValueError(
+                    "full-rotation top-k sum requires hidden_size % 128 == 0"
+                )
             if self.num_experts <= 0:
                 raise ValueError("full-rotation top-k sum requires num_experts > 0")
             if self.use_expert_map and self.route_num_experts <= 0:
@@ -6372,10 +6760,13 @@ class W4A16TopKSumKernel:
         active_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
+        route_stride = self.hidden_size
+        if cutlass.const_expr(self.adapter_logical):
+            route_stride = self.logical_route_stride
         fc2_flat = cute.make_tensor(
             fc2_ptr,
             layout=cute.make_layout(
-                (active_m * Int32(self.topk * self.hidden_size),), stride=(1,)
+                (active_m * Int32(self.topk * route_stride),), stride=(1,)
             ),
         )
         output_flat = cute.make_tensor(
@@ -6433,6 +6824,35 @@ class W4A16TopKSumKernel:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.adapter_logical):
+            idx = Int32(bidx) * Int32(self.cta_threads) + Int32(tidx)
+            total = active_m * Int32(self.hidden_size)
+            if idx < total:
+                token = idx // Int32(self.hidden_size)
+                col = idx - token * Int32(self.hidden_size)
+                acc = cutlass.Float32(0.0)
+                for route in cutlass.range_constexpr(self.topk):
+                    row = token * Int32(self.topk) + Int32(route)
+                    raw_expert = Int64(route_expert_ids_flat[row])
+                    expert = Int32(-1)
+                    if cutlass.const_expr(self.use_expert_map):
+                        if raw_expert >= Int64(0) and raw_expert < Int64(
+                            self.route_num_experts
+                        ):
+                            expert = expert_map_flat[raw_expert.to(Int32)].to(Int32)
+                    else:
+                        if raw_expert >= Int64(0) and raw_expert < Int64(
+                            self.num_experts
+                        ):
+                            expert = raw_expert.to(Int32)
+                    if expert >= Int32(0) and expert < Int32(self.num_experts):
+                        route_value = fc2_flat[
+                            row * Int32(self.logical_route_stride) + col
+                        ].to(cutlass.Float32)
+                        weight = topk_weights_flat[row].to(cutlass.Float32)
+                        acc += _materialize_w4a16_topk_route_f32(route_value) * weight
+                output_flat[idx] = acc
+            return
         if cutlass.const_expr(self.full_rotation):
             tid = Int32(tidx)
             lane = tid & Int32(31)
@@ -6450,24 +6870,25 @@ class W4A16TopKSumKernel:
                 acc3 = cutlass.Float32(0.0)
                 for route in cutlass.range_constexpr(self.topk):
                     row = token * Int32(self.topk) + Int32(route)
-                    raw_expert = route_expert_ids_flat[row].to(Int32)
-                    expert = raw_expert
+                    raw_expert = Int64(route_expert_ids_flat[row])
+                    expert = Int32(-1)
                     if cutlass.const_expr(self.use_expert_map):
-                        expert = Int32(-1)
-                        if (
-                            raw_expert >= Int32(0)
-                            and raw_expert < Int32(self.route_num_experts)
+                        if raw_expert >= Int64(0) and raw_expert < Int64(
+                            self.route_num_experts
                         ):
-                            expert = expert_map_flat[raw_expert].to(Int32)
+                            expert = expert_map_flat[raw_expert.to(Int32)].to(Int32)
+                    else:
+                        if raw_expert >= Int64(0) and raw_expert < Int64(
+                            self.num_experts
+                        ):
+                            expert = raw_expert.to(Int32)
                     if expert >= Int32(0) and expert < Int32(self.num_experts):
                         base = row * Int32(self.hidden_size) + col0
                         v0 = fc2_flat[base + Int32(0)].to(cutlass.Float32)
                         v1 = fc2_flat[base + Int32(1)].to(cutlass.Float32)
                         v2 = fc2_flat[base + Int32(2)].to(cutlass.Float32)
                         v3 = fc2_flat[base + Int32(3)].to(cutlass.Float32)
-                        h0, h1, h2, h3 = self._had128_quad(
-                            v0, v1, v2, v3, lane
-                        )
+                        h0, h1, h2, h3 = self._had128_quad(v0, v1, v2, v3, lane)
                         sbase = expert * Int32(self.hidden_size) + col0
                         s0 = svh_flat[sbase + Int32(0)].to(cutlass.Float32)
                         s1 = svh_flat[sbase + Int32(1)].to(cutlass.Float32)
@@ -6988,10 +7409,17 @@ def compile_w4a16_fused_moe(
     intermediate_rotation: bool = False,
     full_rotation: bool = False,
     rotation_input_dtype: str | None = None,
+    adapter_phase: int = 0,
 ) -> W4A16FusedMoeCompileResult:
     scale_format = _normalize_scale_format(scale_format)
     intermediate_rotation = bool(intermediate_rotation)
     full_rotation = bool(full_rotation)
+    adapter_phase = int(adapter_phase)
+    if adapter_phase not in (0, 1, 2):
+        raise ValueError(
+            f"adapter_phase must be 0 (legacy), 1 (FC1), or 2 (FC2), "
+            f"got {adapter_phase}"
+        )
     rotation_input_dtype = (
         element_dtype if rotation_input_dtype is None else str(rotation_input_dtype)
     )
@@ -7029,9 +7457,7 @@ def compile_w4a16_fused_moe(
             raise ValueError(f"unsupported W4A16 w13_layout {w13_layout!r}")
     elif weight_layout == "trellis3_t256":
         if w13_layout not in _TRELLIS256_W13_LAYOUTS:
-            raise ValueError(
-                f"unsupported trellis3_t256 w13_layout {w13_layout!r}"
-            )
+            raise ValueError(f"unsupported trellis3_t256 w13_layout {w13_layout!r}")
     else:
         w13_layout = "packed"
     direct_topk_routes = bool(direct_topk_routes)
@@ -7064,6 +7490,19 @@ def compile_w4a16_fused_moe(
             raise ValueError(
                 "full_rotation requires apply_router_weight_on_input=False"
             )
+        if adapter_phase and rotation_input_dtype != "bf16":
+            raise ValueError("adapter phases require rotation_input_dtype='bf16'")
+    elif adapter_phase:
+        raise ValueError("adapter phases require full_rotation=True")
+    if adapter_phase and (
+        collect_activation_amax
+        or zero_fc2_output
+        or activation != "silu"
+        or not is_gated
+    ):
+        raise ValueError(
+            "adapter phases require gated silu without calibration or FC2 zeroing"
+        )
     if collect_activation_amax and weight_layout == "trellis3_t256":
         raise NotImplementedError(
             "trellis3_t256 activation-amax collection is not exposed through the "
@@ -7354,6 +7793,7 @@ def compile_w4a16_fused_moe(
         intermediate_rotation=intermediate_rotation,
         full_rotation=full_rotation,
         rotation_input_dtype=rotation_input_dtype,
+        adapter_phase=adapter_phase,
     )
     cache_key = (
         "w4a16_fused_moe",
@@ -7533,6 +7973,11 @@ def compile_w4a16_fused_moe(
         (compile_route_blocks,),
         assumed_align=16,
     )
+    output_experts_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Int32,
+        (compile_routed_rows,),
+        assumed_align=4,
+    )
     route_count_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32,
         (1,),
@@ -7587,6 +8032,17 @@ def compile_w4a16_fused_moe(
         (max(num_experts * hidden_size, 1),),
         assumed_align=16,
     )
+    svh_down_fake = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float16,
+        (max(num_experts * hidden_size, 1),),
+        assumed_align=16,
+    )
+    logical_activation_fake = make_ptr(
+        cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16
+    )
+    logical_io_fake = make_ptr(
+        cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16
+    )
 
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -7607,6 +8063,7 @@ def compile_w4a16_fused_moe(
         w2_global_fake,
         packed_routes_fake,
         block_experts_fake,
+        output_experts_fake,
         route_count_fake,
         activation_amax_fake,
         0,
@@ -7617,12 +8074,15 @@ def compile_w4a16_fused_moe(
         rot_scales_fake,
         suh_gate_fake,
         suh_up_fake,
+        svh_down_fake,
+        logical_activation_fake,
+        logical_io_fake,
         1,
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.fused_moe",
-            4,
+            6,
             cache_key,
         ),
         dsl_compile_options=OptLevel(2),
@@ -7661,6 +8121,7 @@ def compile_w4a16_fused_moe(
         trellis_bits=trellis_bits,
         full_rotation=full_rotation,
         rotation_input_dtype=rotation_input_dtype,
+        adapter_phase=adapter_phase,
     )
     _FUSED_CACHE[cache_key] = result
     return result
@@ -8114,6 +8575,8 @@ def compile_w4a16_topk_sum(
     route_num_experts: int = 0,
     route_ids_dtype: torch.dtype = torch.int32,
     use_expert_map: bool = False,
+    adapter_logical: bool = False,
+    logical_route_stride: int = 0,
 ) -> W4A16TopKSumCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -8131,13 +8594,17 @@ def compile_w4a16_topk_sum(
         int(route_num_experts),
         str(route_ids_dtype),
         bool(use_expert_map),
+        bool(adapter_logical),
+        int(logical_route_stride),
     )
     cached = _SUM_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
     fc2_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
-    output_dtype = cutlass.Float32 if full_rotation else cutlass_dtype
+    output_dtype = (
+        cutlass.Float32 if (full_rotation or adapter_logical) else cutlass_dtype
+    )
     output_fake = make_ptr(output_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
     topk_weights_fake = make_ptr(
         cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4
@@ -8152,9 +8619,7 @@ def compile_w4a16_topk_sum(
     expert_map_fake = make_ptr(
         cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4
     )
-    svh_fake = make_ptr(
-        cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16
-    )
+    svh_fake = make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16)
     kernel = W4A16TopKSumKernel(
         topk=topk,
         hidden_size=hidden_size,
@@ -8163,6 +8628,8 @@ def compile_w4a16_topk_sum(
         num_experts=num_experts,
         route_num_experts=route_num_experts,
         use_expert_map=use_expert_map,
+        adapter_logical=adapter_logical,
+        logical_route_stride=logical_route_stride,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -8179,7 +8646,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            2,
+            4,
             cache_key,
         ),
     )
@@ -8193,6 +8660,8 @@ def compile_w4a16_topk_sum(
         route_num_experts=int(route_num_experts),
         route_ids_dtype=route_ids_dtype,
         use_expert_map=bool(use_expert_map),
+        adapter_logical=bool(adapter_logical),
+        logical_route_stride=int(logical_route_stride),
     )
     _SUM_CACHE[cache_key] = result
     return result
@@ -8440,11 +8909,20 @@ def _w4a16_fused_moe_launch_flat(
     rotation_input: torch.Tensor | None = None,
     suh_gate_table: torch.Tensor | None = None,
     suh_up_table: torch.Tensor | None = None,
+    adapter_phase: int = 0,
+    logical_activation: torch.Tensor | None = None,
+    logical_io: torch.Tensor | None = None,
+    svh_down_table: torch.Tensor | None = None,
+    output_expert_ids: torch.Tensor | None = None,
+    precompiled_launch: W4A16FusedMoeCompileResult | None = None,
 ) -> None:
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     collect_activation_amax = bool(collect_activation_amax)
     intermediate_rotation = bool(intermediate_rotation)
     full_rotation = bool(full_rotation)
+    adapter_phase = int(adapter_phase)
+    if adapter_phase not in (0, 1, 2):
+        raise ValueError(f"invalid W4A16 adapter_phase={adapter_phase}")
     if collect_activation_amax and activation_amax is None:
         raise ValueError("activation_amax is required for calibrated W4A16 launch")
     activation_amax_arg = (
@@ -8474,43 +8952,90 @@ def _w4a16_fused_moe_launch_flat(
         suh_gate_arg = suh_gate_table.reshape(-1)
         suh_up_arg = suh_up_table.reshape(-1)
         rotation_input_dtype = _normalize_element_dtype(rotation_input.dtype)
+        if adapter_phase:
+            if logical_activation is None or logical_io is None:
+                raise ValueError(
+                    "adapter phase launch requires logical_activation and logical_io"
+                )
+            if (
+                logical_activation.dtype != torch.bfloat16
+                or logical_io.dtype != torch.bfloat16
+            ):
+                raise TypeError("adapter phase logical tensors must be torch.bfloat16")
+            if adapter_phase == 2 and svh_down_table is None:
+                raise ValueError("adapter phase 2 requires svh_down_table")
+            if adapter_phase == 2 and output_expert_ids is None:
+                raise ValueError("adapter phase 2 requires output_expert_ids")
+        logical_activation_arg = (
+            rotation_input if logical_activation is None else logical_activation
+        )
+        logical_io_arg = rotation_input if logical_io is None else logical_io
+        svh_down_arg = (
+            suh_gate_arg if svh_down_table is None else svh_down_table.reshape(-1)
+        )
     else:
         suh_gate_arg = _rot_scales_dummy(w13_global_scale.device)
         suh_up_arg = suh_gate_arg
         rotation_input_dtype = element_dtype
-    fused = compile_w4a16_fused_moe(
-        size_m=size_m,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        num_experts=num_experts,
-        top_k=topk,
-        activation=activation,
-        apply_router_weight_on_input=bool(apply_router_weight_on_input),
-        zero_fc2_output=bool(zero_fc2_output),
-        moe_block_size=moe_block_size,
-        max_m_blocks=max_m_blocks,
-        element_dtype=element_dtype,
-        fast_math=bool(fast_math),
-        sms=sms,
-        max_shared_mem=max_shared_mem,
-        swiglu_limit=swiglu_limit,
-        swiglu_alpha=swiglu_alpha,
-        swiglu_beta=swiglu_beta,
-        weight_layout=weight_layout,
-        scale_format=scale_format,
-        w13_layout=w13_layout,
-        trellis_bits=trellis_bits,
-        direct_topk_routes=bool(direct_topk_routes),
-        tc_decode_fused_sum=bool(tc_decode_fused_sum),
-        collect_activation_amax=collect_activation_amax,
-        # The custom-op boundary cannot carry the compiled launch object. Re-pin
-        # its selected geometry so tile-specific packs (notably NF3) resolve the
-        # identical cache entry instead of silently recompiling with auto tiles.
-        force_tile_config=(fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n),
-        intermediate_rotation=intermediate_rotation,
-        full_rotation=full_rotation,
-        rotation_input_dtype=rotation_input_dtype,
-    )
+        logical_activation_arg = rotation_input
+        logical_io_arg = rotation_input
+        svh_down_arg = suh_gate_arg
+    if output_expert_ids is None:
+        output_expert_ids_arg = packed_route_indices
+    else:
+        if (
+            output_expert_ids.dtype != torch.int32
+            or output_expert_ids.device != a_input.device
+            or not output_expert_ids.is_contiguous()
+            or int(output_expert_ids.numel()) < int(m) * int(topk)
+        ):
+            raise ValueError(
+                "output_expert_ids must be contiguous int32 route metadata on "
+                "the launch device"
+            )
+        output_expert_ids_arg = output_expert_ids
+    if precompiled_launch is None:
+        fused = compile_w4a16_fused_moe(
+            size_m=size_m,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            top_k=topk,
+            activation=activation,
+            apply_router_weight_on_input=bool(apply_router_weight_on_input),
+            zero_fc2_output=bool(zero_fc2_output),
+            moe_block_size=moe_block_size,
+            max_m_blocks=max_m_blocks,
+            element_dtype=element_dtype,
+            fast_math=bool(fast_math),
+            sms=sms,
+            max_shared_mem=max_shared_mem,
+            swiglu_limit=swiglu_limit,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            weight_layout=weight_layout,
+            scale_format=scale_format,
+            w13_layout=w13_layout,
+            trellis_bits=trellis_bits,
+            direct_topk_routes=bool(direct_topk_routes),
+            tc_decode_fused_sum=bool(tc_decode_fused_sum),
+            collect_activation_amax=collect_activation_amax,
+            # The custom-op boundary cannot carry the compiled launch object.
+            # Re-pin its selected geometry so tile-specific packs resolve the
+            # identical cache entry instead of silently recompiling.
+            force_tile_config=(fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n),
+            intermediate_rotation=intermediate_rotation,
+            full_rotation=full_rotation,
+            rotation_input_dtype=rotation_input_dtype,
+            adapter_phase=adapter_phase,
+        )
+    else:
+        fused = precompiled_launch
+        if int(fused.adapter_phase) != adapter_phase:
+            raise RuntimeError(
+                "precompiled W4A16 adapter phase mismatch: "
+                f"planned={fused.adapter_phase}, requested={adapter_phase}"
+            )
     fused.compiled(
         make_ptr(
             _cutlass_element_dtype(element_dtype),
@@ -8541,6 +9066,7 @@ def _w4a16_fused_moe_launch_flat(
         w2_global_scale,
         packed_route_indices,
         block_expert_ids,
+        output_expert_ids_arg,
         packed_route_count,
         activation_amax_arg,
         int(layer_idx),
@@ -8556,6 +9082,19 @@ def _w4a16_fused_moe_launch_flat(
         rot_scales_arg,
         suh_gate_arg,
         suh_up_arg,
+        svh_down_arg,
+        make_ptr(
+            cutlass.BFloat16,
+            logical_activation_arg.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            cutlass.BFloat16,
+            logical_io_arg.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
         m,
         _w4a16_fused_persistent_grid_x(
             fused=fused,
@@ -8567,6 +9106,109 @@ def _w4a16_fused_moe_launch_flat(
             sms=sms,
         ),
         cuda.CUstream(stream_int),
+    )
+
+
+def launch_w4a16_trellis_adapter_phase(
+    *,
+    a_input: torch.Tensor,
+    prepared,
+    intermediate_cache13: torch.Tensor,
+    transformed_activation: torch.Tensor,
+    logical_activation: torch.Tensor,
+    logical_io: torch.Tensor,
+    fc1_c_tmp: torch.Tensor,
+    fc2_c_tmp: torch.Tensor,
+    packed_route_indices: torch.Tensor,
+    block_expert_ids: torch.Tensor,
+    packed_route_count: torch.Tensor,
+    output_expert_ids: torch.Tensor,
+    rotation_a_gate: torch.Tensor,
+    rotation_a_up: torch.Tensor,
+    intermediate_rotations: torch.Tensor,
+    gate_suh: torch.Tensor,
+    up_suh: torch.Tensor,
+    down_svh: torch.Tensor,
+    active_m: int,
+    launch: W4A16FusedMoeCompileResult,
+    sms: int,
+    max_shared_mem: int,
+    stream: cuda.CUstream | None = None,
+) -> None:
+    """Launch one precompiled logical Trellis phase without route repacking."""
+    phase = int(launch.adapter_phase)
+    if phase not in (1, 2):
+        raise ValueError(f"expected a staged Trellis launch, got adapter_phase={phase}")
+    if getattr(prepared, "weight_layout", None) != "trellis3_t256":
+        raise ValueError("staged Trellis phases require native trellis3_t256 weights")
+    stream = current_cuda_stream() if stream is None else stream
+    _w4a16_fused_moe_launch_flat(
+        a_input=rotation_a_gate,
+        w13_arg=prepared.w13.view(torch.int32).view(-1),
+        w2_arg=prepared.w2.view(torch.int32).view(-1),
+        fc1_out=intermediate_cache13.view(-1),
+        activated=transformed_activation.view(-1),
+        fc2_out=intermediate_cache13.view(-1),
+        w13_scale_i32=prepared.w13_scale.view(torch.uint8).view(torch.int32).view(-1),
+        w2_scale_i32=prepared.w2_scale.view(torch.uint8).view(torch.int32).view(-1),
+        w13_global_scale=prepared.w13_global_scale,
+        w2_global_scale=prepared.w2_global_scale,
+        packed_route_indices=packed_route_indices,
+        block_expert_ids=block_expert_ids,
+        output_expert_ids=output_expert_ids,
+        packed_route_count=packed_route_count,
+        activation_amax=None,
+        layer_idx=0,
+        # Adapter phases compile every router-weight read away. Supply a stable
+        # FP32 metadata pointer rather than plumbing caller router weights into
+        # FC1/FC2; the real router tensor is consumed only by run_sum.
+        topk_weights=prepared.w13_global_scale,
+        fc1_scratch=fc1_c_tmp,
+        fc2_scratch=fc2_c_tmp,
+        workspace=prepared.workspace,
+        m=int(active_m),
+        size_m=int(launch.size_m),
+        hidden_size=int(launch.hidden_size),
+        intermediate_size=int(launch.intermediate_size),
+        num_experts=int(launch.num_experts),
+        topk=int(launch.top_k),
+        activation=launch.activation,
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        moe_block_size=int(launch.moe_block_size),
+        max_m_blocks=int(launch.max_m_blocks),
+        element_dtype="fp16",
+        fast_math=bool(launch.fast_math),
+        sms=int(sms),
+        max_shared_mem=int(max_shared_mem),
+        has_swiglu_limit=False,
+        swiglu_limit_value=0.0,
+        swiglu_alpha=float(launch.swiglu_alpha),
+        swiglu_beta=float(launch.swiglu_beta),
+        weight_layout="trellis3_t256",
+        scale_format=launch.scale_format,
+        w13_layout=launch.w13_layout,
+        fc1_tile_k=int(launch.fc1_tile_k),
+        fc1_tile_n=int(launch.fc1_tile_n),
+        fc2_tile_k=int(launch.fc2_tile_k),
+        fc2_tile_n=int(launch.fc2_tile_n),
+        direct_topk_routes=False,
+        tc_decode_fused_sum=False,
+        collect_activation_amax=False,
+        stream_int=int(stream),
+        rot_scales=intermediate_rotations,
+        intermediate_rotation=True,
+        a_input_up=rotation_a_up,
+        trellis_bits=int(launch.trellis_bits),
+        full_rotation=True,
+        rotation_input=a_input,
+        suh_gate_table=gate_suh,
+        suh_up_table=up_suh,
+        adapter_phase=phase,
+        logical_activation=logical_activation,
+        logical_io=logical_io,
+        svh_down_table=down_svh if phase == 2 else None,
+        precompiled_launch=launch,
     )
 
 
@@ -8967,23 +9609,39 @@ def _w4a16_topk_sum_launch_flat(
     route_expert_ids: torch.Tensor | None = None,
     expert_map: torch.Tensor | None = None,
     svh_table: torch.Tensor | None = None,
+    adapter_logical: bool = False,
+    logical_route_stride: int = 0,
+    precompiled_launch: W4A16TopKSumCompileResult | None = None,
 ) -> None:
     full_rotation = bool(full_rotation)
+    adapter_logical = bool(adapter_logical)
     route_ids_dtype = (
         torch.int32 if route_expert_ids is None else route_expert_ids.dtype
     )
     route_num_experts = 0 if expert_map is None else int(expert_map.numel())
-    sum_kernel = compile_w4a16_topk_sum(
-        m=m,
-        topk=topk,
-        hidden_size=hidden_size,
-        element_dtype=element_dtype,
-        full_rotation=full_rotation,
-        num_experts=num_experts,
-        route_num_experts=route_num_experts,
-        route_ids_dtype=route_ids_dtype,
-        use_expert_map=expert_map is not None,
-    )
+    if precompiled_launch is None:
+        sum_kernel = compile_w4a16_topk_sum(
+            m=m,
+            topk=topk,
+            hidden_size=hidden_size,
+            element_dtype=element_dtype,
+            full_rotation=full_rotation,
+            num_experts=num_experts,
+            route_num_experts=route_num_experts,
+            route_ids_dtype=route_ids_dtype,
+            use_expert_map=expert_map is not None,
+            adapter_logical=adapter_logical,
+            logical_route_stride=logical_route_stride,
+        )
+    else:
+        sum_kernel = precompiled_launch
+        if (
+            not sum_kernel.adapter_logical
+            or int(sum_kernel.logical_route_stride) != int(logical_route_stride)
+            or sum_kernel.route_ids_dtype != route_ids_dtype
+            or bool(sum_kernel.use_expert_map) != bool(expert_map is not None)
+        ):
+            raise RuntimeError("precompiled adapter-logical top-k sum mismatch")
     dummy_addr = output.data_ptr()
     weights_addr = dummy_addr if topk_weights is None else topk_weights.data_ptr()
     route_ids_addr = (
@@ -9003,7 +9661,11 @@ def _w4a16_topk_sum_launch_flat(
             assumed_align=16,
         ),
         make_ptr(
-            cutlass.Float32 if full_rotation else _cutlass_element_dtype(element_dtype),
+            (
+                cutlass.Float32
+                if (full_rotation or adapter_logical)
+                else _cutlass_element_dtype(element_dtype)
+            ),
             output.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
@@ -9034,6 +9696,40 @@ def _w4a16_topk_sum_launch_flat(
         ),
         m,
         cuda.CUstream(stream_int),
+    )
+
+
+def launch_w4a16_adapter_logical_sum(
+    *,
+    route_output: torch.Tensor,
+    output: torch.Tensor,
+    topk_weights: torch.Tensor,
+    route_expert_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    active_m: int,
+    launch: W4A16TopKSumCompileResult,
+    stream: cuda.CUstream | None = None,
+) -> None:
+    """Apply router weights once to logical BF16 route rows and sum in FP32."""
+    if not launch.adapter_logical:
+        raise ValueError("expected an adapter-logical W4A16 top-k sum launch")
+    stream = current_cuda_stream() if stream is None else stream
+    _w4a16_topk_sum_launch_flat(
+        fc2_out=route_output,
+        output=output,
+        m=int(active_m),
+        topk=int(launch.topk),
+        hidden_size=int(launch.hidden_size),
+        element_dtype="bf16",
+        stream_int=int(stream),
+        full_rotation=False,
+        num_experts=int(launch.num_experts),
+        topk_weights=topk_weights,
+        route_expert_ids=route_expert_ids,
+        expert_map=expert_map,
+        adapter_logical=True,
+        logical_route_stride=int(launch.logical_route_stride),
+        precompiled_launch=launch,
     )
 
 
@@ -9276,11 +9972,14 @@ def pack_topk_routes_by_expert(
     num_experts: int,
     *,
     expert_map: torch.Tensor | None = None,
+    route_num_experts: int | None = None,
     packed_route_indices: torch.Tensor | None = None,
     block_expert_ids: torch.Tensor | None = None,
     packed_route_count: torch.Tensor | None = None,
     expert_offsets: torch.Tensor | None = None,
     expert_counts: torch.Tensor | None = None,
+    output_expert_map: torch.Tensor | None = None,
+    output_expert_ids: torch.Tensor | None = None,
     stream: cuda.CUstream | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Group top-k routes by expert and pad each group to the GEMM M-block size."""
@@ -9289,13 +9988,33 @@ def pack_topk_routes_by_expert(
         raise ValueError(f"block_size must be positive, got {block_size}")
     if num_experts <= 0:
         raise ValueError(f"num_experts must be positive, got {num_experts}")
-    _validate_expert_map(expert_map, exact_num_experts=int(num_experts))
+    route_num_experts = (
+        int(num_experts) if route_num_experts is None else int(route_num_experts)
+    )
+    _validate_expert_map(
+        expert_map,
+        device=topk_ids.device,
+        exact_num_experts=route_num_experts,
+    )
+    if output_expert_map is not None:
+        _validate_expert_map(
+            output_expert_map,
+            device=topk_ids.device,
+            exact_num_experts=int(output_expert_map.numel()),
+        )
+        if output_expert_ids is None:
+            raise ValueError(
+                "output_expert_ids is required when output_expert_map is provided"
+            )
     del stream
     return _pack_topk_routes_by_expert(
         topk_ids,
         int(block_size),
         int(num_experts),
         expert_map=expert_map,
+        output_expert_map=output_expert_map,
+        output_expert_ids=output_expert_ids,
+        route_num_experts=route_num_experts,
         packed_route_indices=packed_route_indices,
         block_expert_ids=block_expert_ids,
         packed_route_count=packed_route_count,
@@ -9407,9 +10126,7 @@ def _run_trellis256_dense_current_device(
             f"output must be contiguous {x.dtype} with shape {(m, size_n)} on {x.device}"
         )
     if gemm_output is None:
-        gemm_output = torch.empty(
-            (m, size_n), dtype=compute_dtype, device=x.device
-        )
+        gemm_output = torch.empty((m, size_n), dtype=compute_dtype, device=x.device)
     elif (
         tuple(gemm_output.shape) != (m, size_n)
         or gemm_output.dtype != compute_dtype
@@ -9507,9 +10224,7 @@ def _run_trellis256_dense_current_device(
     )
 
     gemm_f16 = (
-        gemm_output
-        if compute_dtype == torch.float16
-        else gemm_output.to(torch.float16)
+        gemm_output if compute_dtype == torch.float16 else gemm_output.to(torch.float16)
     )
     if output.dtype == torch.float16:
         hadamard_128(gemm_f16, output, None, prepared_dense.svh, 1.0)
@@ -9617,7 +10332,9 @@ def run_w4a16_moe(
     else:
         element_dtype = rotation_input_dtype
         if output.dtype != a_input.dtype:
-            raise TypeError(f"output must have dtype {a_input.dtype}, got {output.dtype}")
+            raise TypeError(
+                f"output must have dtype {a_input.dtype}, got {output.dtype}"
+            )
         if prepared_dtype != a_input.dtype:
             raise TypeError(
                 f"prepared weights were built for {prepared_dtype}, but a_input has dtype {a_input.dtype}"
@@ -9661,9 +10378,7 @@ def run_w4a16_moe(
             raise ValueError(f"unsupported W4A16 w13_layout {w13_layout!r}")
     elif weight_layout == "trellis3_t256":
         if w13_layout not in _TRELLIS256_W13_LAYOUTS:
-            raise ValueError(
-                f"unsupported trellis3_t256 w13_layout {w13_layout!r}"
-            )
+            raise ValueError(f"unsupported trellis3_t256 w13_layout {w13_layout!r}")
     else:
         w13_layout = "packed"
     dual_a_required = bool(
@@ -9720,13 +10435,6 @@ def run_w4a16_moe(
         raise ValueError("prepared weights do not match activation")
     if tuple(output.shape) != (m, hidden_size):
         raise ValueError(f"output must have shape {(m, hidden_size)}")
-    if expert_map is not None and int(expert_map.numel()) < int(prepared.num_experts):
-        raise ValueError("expert_map cannot be shorter than the local expert count")
-    if (
-        output_expert_map is not None
-        and int(output_expert_map.numel()) < int(prepared.num_experts)
-    ):
-        raise ValueError("output_expert_map cannot be shorter than the local expert count")
     if full_rotation:
         if apply_router_weight_on_input:
             raise ValueError(
@@ -9796,11 +10504,14 @@ def run_w4a16_moe(
     )
     collect_activation_amax = activation_amax is not None
 
+    # Raw route ids index expert_map, but every packed block names a local
+    # weight/table row. Keep those domains distinct when their sizes differ.
+    local_num_experts = int(prepared.num_experts)
     route_num_experts = (
         int(expert_map.numel()) if expert_map is not None else int(prepared.num_experts)
     )
     if fused_launch is None:
-        block_size_m = select_route_block_size_m(m, topk, route_num_experts)
+        block_size_m = select_route_block_size_m(m, topk, local_num_experts)
     else:
         block_size_m = int(fused_launch.moe_block_size)
     if block_size_m not in _ALLOWED_ROUTED_SIZES:
@@ -9960,7 +10671,7 @@ def run_w4a16_moe(
         route_slots_capacity = max_packed_route_slots(
             int(fused_launch.size_m) * int(topk),
             int(block_size_m),
-            route_num_experts,
+            local_num_experts,
         )
         route_blocks_capacity = (route_slots_capacity + int(block_size_m) - 1) // int(
             block_size_m
@@ -9988,8 +10699,9 @@ def run_w4a16_moe(
             pack_topk_routes_by_expert(
                 topk_ids,
                 block_size_m,
-                route_num_experts,
+                local_num_experts,
                 expert_map=expert_map,
+                route_num_experts=route_num_experts,
                 packed_route_indices=packed_route_indices,
                 block_expert_ids=block_expert_ids,
                 packed_route_count=packed_route_count,
@@ -10010,7 +10722,7 @@ def run_w4a16_moe(
         prepared,
         m=m,
         topk=topk,
-        route_num_experts=route_num_experts,
+        route_num_experts=local_num_experts,
         sms=sms,
         full_rotation=full_rotation,
         block_size_m=block_size_m,
@@ -10106,6 +10818,7 @@ def run_w4a16_moe(
             dual_a_required,
             full_rotation,
             rotation_input_dtype,
+            0,
         )
         actual_fused = (
             int(fused_launch.hidden_size),
@@ -10137,6 +10850,7 @@ def run_w4a16_moe(
             bool(getattr(fused_launch, "dual_a", False)),
             bool(getattr(fused_launch, "full_rotation", False)),
             getattr(fused_launch, "rotation_input_dtype", fused_launch.element_dtype),
+            int(getattr(fused_launch, "adapter_phase", 0)),
         )
         if actual_fused != expected_fused or int(fused_launch.max_m_blocks) < int(
             required_m_blocks
@@ -10303,38 +11017,106 @@ def run_w4a16_moe(
         # bitrate reaches compilation without widening the stable public op ABI.
         # Other production layouts keep the registered path byte-identical.
         (
-            _rc_a, _rc_w13, _rc_w2, _rc_fc1, _rc_act, _rc_fc2, _rc_w13s, _rc_w2s,
-            _rc_w13g, _rc_w2g, _rc_pri, _rc_bei, _rc_prc,
+            _rc_a,
+            _rc_w13,
+            _rc_w2,
+            _rc_fc1,
+            _rc_act,
+            _rc_fc2,
+            _rc_w13s,
+            _rc_w2s,
+            _rc_w13g,
+            _rc_w2g,
+            _rc_pri,
+            _rc_bei,
+            _rc_prc,
         ) = launch_common
         (
-            _lt_tw, _lt_fc1s, _lt_fc2s, _lt_ws, _lt_m, _lt_capm, _lt_h, _lt_i,
-            _lt_ne, _lt_tk, _lt_act, _lt_arwi, _lt_zfo, _lt_bsm, _lt_mmb,
-            _lt_edt, _lt_fm, _lt_sms, _lt_msm, _lt_hsl, _lt_slv, _lt_sa, _lt_sb,
-            _lt_wl, _lt_sf, _lt_w13l, _lt_fc1tk, _lt_fc1tn, _lt_fc2tk,
+            _lt_tw,
+            _lt_fc1s,
+            _lt_fc2s,
+            _lt_ws,
+            _lt_m,
+            _lt_capm,
+            _lt_h,
+            _lt_i,
+            _lt_ne,
+            _lt_tk,
+            _lt_act,
+            _lt_arwi,
+            _lt_zfo,
+            _lt_bsm,
+            _lt_mmb,
+            _lt_edt,
+            _lt_fm,
+            _lt_sms,
+            _lt_msm,
+            _lt_hsl,
+            _lt_slv,
+            _lt_sa,
+            _lt_sb,
+            _lt_wl,
+            _lt_sf,
+            _lt_w13l,
+            _lt_fc1tk,
+            _lt_fc1tn,
+            _lt_fc2tk,
             _lt_fc2tn,
         ) = launch_tail
         launch_a = rotation_a_gate if full_rotation else _rc_a
         launch_a_up = rotation_a_up if full_rotation else a_input_up
         assert launch_a is not None
         _w4a16_fused_moe_launch_flat(
-            a_input=launch_a, w13_arg=_rc_w13, w2_arg=_rc_w2, fc1_out=_rc_fc1,
-            activated=_rc_act, fc2_out=_rc_fc2, w13_scale_i32=_rc_w13s,
-            w2_scale_i32=_rc_w2s, w13_global_scale=_rc_w13g, w2_global_scale=_rc_w2g,
-            packed_route_indices=_rc_pri, block_expert_ids=_rc_bei,
-            packed_route_count=_rc_prc, activation_amax=None, layer_idx=0,
-            topk_weights=_lt_tw, fc1_scratch=_lt_fc1s, fc2_scratch=_lt_fc2s,
-            workspace=_lt_ws, m=_lt_m, size_m=_lt_capm, hidden_size=_lt_h,
-            intermediate_size=_lt_i, num_experts=_lt_ne, topk=_lt_tk,
-            activation=_lt_act, apply_router_weight_on_input=_lt_arwi,
-            zero_fc2_output=_lt_zfo, moe_block_size=_lt_bsm, max_m_blocks=_lt_mmb,
-            element_dtype=_lt_edt, fast_math=_lt_fm, sms=_lt_sms, max_shared_mem=_lt_msm,
-            has_swiglu_limit=_lt_hsl, swiglu_limit_value=_lt_slv, swiglu_alpha=_lt_sa,
-            swiglu_beta=_lt_sb, weight_layout=_lt_wl, scale_format=_lt_sf,
-            w13_layout=_lt_w13l, fc1_tile_k=_lt_fc1tk, fc1_tile_n=_lt_fc1tn,
-            fc2_tile_k=_lt_fc2tk, fc2_tile_n=_lt_fc2tn,
+            a_input=launch_a,
+            w13_arg=_rc_w13,
+            w2_arg=_rc_w2,
+            fc1_out=_rc_fc1,
+            activated=_rc_act,
+            fc2_out=_rc_fc2,
+            w13_scale_i32=_rc_w13s,
+            w2_scale_i32=_rc_w2s,
+            w13_global_scale=_rc_w13g,
+            w2_global_scale=_rc_w2g,
+            packed_route_indices=_rc_pri,
+            block_expert_ids=_rc_bei,
+            packed_route_count=_rc_prc,
+            activation_amax=None,
+            layer_idx=0,
+            topk_weights=_lt_tw,
+            fc1_scratch=_lt_fc1s,
+            fc2_scratch=_lt_fc2s,
+            workspace=_lt_ws,
+            m=_lt_m,
+            size_m=_lt_capm,
+            hidden_size=_lt_h,
+            intermediate_size=_lt_i,
+            num_experts=_lt_ne,
+            topk=_lt_tk,
+            activation=_lt_act,
+            apply_router_weight_on_input=_lt_arwi,
+            zero_fc2_output=_lt_zfo,
+            moe_block_size=_lt_bsm,
+            max_m_blocks=_lt_mmb,
+            element_dtype=_lt_edt,
+            fast_math=_lt_fm,
+            sms=_lt_sms,
+            max_shared_mem=_lt_msm,
+            has_swiglu_limit=_lt_hsl,
+            swiglu_limit_value=_lt_slv,
+            swiglu_alpha=_lt_sa,
+            swiglu_beta=_lt_sb,
+            weight_layout=_lt_wl,
+            scale_format=_lt_sf,
+            w13_layout=_lt_w13l,
+            fc1_tile_k=_lt_fc1tk,
+            fc1_tile_n=_lt_fc1tn,
+            fc2_tile_k=_lt_fc2tk,
+            fc2_tile_n=_lt_fc2tn,
             direct_topk_routes=bool(use_direct_topk_routes),
-            tc_decode_fused_sum=bool(use_tc_decode), collect_activation_amax=False,
-            stream_int=int(stream), rot_scales=rot_arg,
+            tc_decode_fused_sum=bool(use_tc_decode),
+            collect_activation_amax=False,
+            stream_int=int(stream),
+            rot_scales=rot_arg,
             intermediate_rotation=_intermediate_rotation,
             a_input_up=launch_a_up,
             trellis_bits=trellis_bits,
@@ -11156,6 +11938,8 @@ __all__ = [
     "compile_w4a16_fused_moe_hybrid",
     "compile_w4a16_gemm",
     "compile_w4a16_topk_sum",
+    "launch_w4a16_adapter_logical_sum",
+    "launch_w4a16_trellis_adapter_phase",
     "pack_topk_routes_by_expert",
     "run_trellis256_dense",
     "run_w4a16_moe",

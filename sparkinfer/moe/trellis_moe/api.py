@@ -31,6 +31,18 @@ from ._impl import (
 from ._impl import (
     run_trellis_moe as run,
 )
+from ._impl import (
+    run_trellis_moe_fc1 as run_fc1,
+)
+from ._impl import (
+    trellis_moe_activation_output as activation_output,
+)
+from ._impl import (
+    run_trellis_moe_fc2 as run_fc2,
+)
+from ._impl import (
+    run_trellis_moe_sum as run_sum,
+)
 
 
 def is_supported(device=None) -> bool:
@@ -43,10 +55,14 @@ __all__ = [
     "Caps",
     "Plan",
     "Weights",
+    "activation_output",
     "bind",
     "clear_caches",
     "is_supported",
     "plan",
     "prepare_weights",
     "run",
+    "run_fc1",
+    "run_fc2",
+    "run_sum",
 ]

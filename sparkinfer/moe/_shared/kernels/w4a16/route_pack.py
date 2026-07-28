@@ -30,6 +30,7 @@ def _w4a16_route_count_kernel(
     counts,
     live_numel,
     NUM_EXPERTS: tl.constexpr,
+    ROUTE_NUM_EXPERTS: tl.constexpr,
     HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
@@ -40,15 +41,14 @@ def _w4a16_route_count_kernel(
     sort kernel (expert_map aware). Writes ``counts[NUM_EXPERTS]``."""
     pid = tl.program_id(0)
     offsets = pid * BLOCK_T + tl.arange(0, BLOCK_T)
-    raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-        tl.int32
-    )
-    valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
-    ids = raw_ids
+    raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+    valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < ROUTE_NUM_EXPERTS)
+    ids = tl.where(valid, raw_ids, 0)
     if HAS_EXPERT_MAP:
-        safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
+        safe_ids = tl.where(valid, raw_ids, 0)
         ids = tl.load(expert_map + safe_ids, mask=valid, other=-1).to(tl.int32)
         valid = valid & (ids >= 0) & (ids < NUM_EXPERTS)
+        ids = tl.where(valid, ids, 0)
     tl.atomic_add(counts + ids, 1, sem="relaxed", mask=valid)
 
 
@@ -155,6 +155,7 @@ def _pack_topk_routes_small_prefix_kernel(
     NUMEL_CAPACITY: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
+    ROUTE_NUM_EXPERTS: tl.constexpr,
     MAX_PACKED_ROUTES: tl.constexpr,
     MAX_ROUTE_BLOCKS: tl.constexpr,
     HAS_EXPERT_MAP: tl.constexpr,
@@ -170,15 +171,14 @@ def _pack_topk_routes_small_prefix_kernel(
     route_offsets = tl.arange(0, BLOCK_T)
     for start in tl.range(0, NUMEL_CAPACITY, BLOCK_T):
         offsets = start + route_offsets
-        raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-            tl.int32
-        )
-        valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
-        ids = raw_ids
+        raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+        valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < ROUTE_NUM_EXPERTS)
+        ids = tl.where(valid, raw_ids, 0)
         if HAS_EXPERT_MAP:
-            safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
+            safe_ids = tl.where(valid, raw_ids, 0)
             ids = tl.load(expert_map + safe_ids, mask=valid, other=-1).to(tl.int32)
             valid = valid & (ids >= 0) & (ids < NUM_EXPERTS)
+            ids = tl.where(valid, ids, 0)
 
         matches = (
             (experts[:, None] == ids[None, :]) & expert_mask[:, None] & valid[None, :]
@@ -228,6 +228,7 @@ def _pack_topk_routes_prefix_kernel(
     NUMEL_CAPACITY: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
+    ROUTE_NUM_EXPERTS: tl.constexpr,
     HAS_EXPERT_MAP: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -239,15 +240,14 @@ def _pack_topk_routes_prefix_kernel(
     route_offsets = tl.arange(0, BLOCK_T)
     for start in tl.range(0, NUMEL_CAPACITY, BLOCK_T):
         offsets = start + route_offsets
-        raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-            tl.int32
-        )
-        valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
-        ids = raw_ids
+        raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+        valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < ROUTE_NUM_EXPERTS)
+        ids = tl.where(valid, raw_ids, 0)
         if HAS_EXPERT_MAP:
-            safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
+            safe_ids = tl.where(valid, raw_ids, 0)
             ids = tl.load(expert_map + safe_ids, mask=valid, other=-1).to(tl.int32)
             valid = valid & (ids >= 0) & (ids < NUM_EXPERTS)
+            ids = tl.where(valid, ids, 0)
 
         matches = (
             (experts[:, None] == ids[None, :]) & expert_mask[:, None] & valid[None, :]
@@ -269,24 +269,52 @@ def _pack_topk_routes_prefix_kernel(
 def _pack_topk_routes_sort_kernel(
     topk_ids,
     expert_map,
+    output_expert_map,
     packed_route_indices,
+    output_expert_ids,
     expert_offsets,
     live_numel,
     NUM_EXPERTS: tl.constexpr,
+    ROUTE_NUM_EXPERTS: tl.constexpr,
+    OUTPUT_ROUTE_NUM_EXPERTS: tl.constexpr,
     HAS_EXPERT_MAP: tl.constexpr,
+    HAS_OUTPUT_EXPERT_MAP: tl.constexpr,
+    WRITE_OUTPUT_EXPERT_IDS: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offsets = pid * BLOCK_T + tl.arange(0, BLOCK_T)
-    raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-        tl.int32
-    )
-    valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
-    ids = raw_ids
+    raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+    raw_valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < ROUTE_NUM_EXPERTS)
+    valid = raw_valid
+    ids = tl.where(valid, raw_ids, 0)
     if HAS_EXPERT_MAP:
-        safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
+        safe_ids = tl.where(valid, raw_ids, 0)
         ids = tl.load(expert_map + safe_ids, mask=valid, other=-1).to(tl.int32)
         valid = valid & (ids >= 0) & (ids < NUM_EXPERTS)
+        ids = tl.where(valid, ids, 0)
+
+    if WRITE_OUTPUT_EXPERT_IDS:
+        output_ids = tl.where(valid, ids, -1).to(tl.int32)
+        if HAS_OUTPUT_EXPERT_MAP:
+            output_valid = (
+                (offsets < live_numel)
+                & (raw_ids >= 0)
+                & (raw_ids < OUTPUT_ROUTE_NUM_EXPERTS)
+            )
+            safe_output_ids = tl.where(output_valid, raw_ids, 0)
+            mapped_output_ids = tl.load(
+                output_expert_map + safe_output_ids,
+                mask=output_valid,
+                other=-1,
+            ).to(tl.int32)
+            output_valid = (
+                output_valid
+                & (mapped_output_ids >= 0)
+                & (mapped_output_ids < NUM_EXPERTS)
+            )
+            output_ids = tl.where(output_valid, mapped_output_ids, -1)
+        tl.store(output_expert_ids + offsets, output_ids, mask=offsets < live_numel)
 
     ranks = tl.atomic_add(expert_offsets + ids, 1, sem="relaxed", mask=valid)
     tl.store(packed_route_indices + ranks, offsets, mask=valid)
@@ -298,12 +326,40 @@ def pack_topk_routes_by_expert(
     num_experts: int,
     *,
     expert_map: torch.Tensor | None = None,
+    output_expert_map: torch.Tensor | None = None,
+    output_expert_ids: torch.Tensor | None = None,
+    route_num_experts: int | None = None,
     packed_route_indices: torch.Tensor | None = None,
     block_expert_ids: torch.Tensor | None = None,
     packed_route_count: torch.Tensor | None = None,
     expert_offsets: torch.Tensor | None = None,
     expert_counts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack into the local ``num_experts`` grouping domain.
+
+    ``route_num_experts`` bounds raw ids before ``expert_map`` resolves them;
+    without a map the raw and local domains must be identical.
+    """
+    num_experts = int(num_experts)
+    route_num_experts = (
+        num_experts if route_num_experts is None else int(route_num_experts)
+    )
+    if num_experts <= 0 or route_num_experts <= 0:
+        raise ValueError("route pack expert domains must be positive")
+    if expert_map is None and route_num_experts != num_experts:
+        raise ValueError("a distinct route expert domain requires expert_map")
+    if expert_map is not None and int(expert_map.numel()) < route_num_experts:
+        raise ValueError(
+            "expert_map is shorter than the route expert domain: "
+            f"{int(expert_map.numel())} < {route_num_experts}"
+        )
+    if output_expert_map is not None:
+        if output_expert_ids is None:
+            raise ValueError(
+                "output_expert_ids is required when output_expert_map is provided"
+            )
+        if int(output_expert_map.numel()) <= 0:
+            raise ValueError("output_expert_map must not be empty")
     numel = int(topk_ids.numel())
     topk = int(topk_ids.shape[-1]) if topk_ids.ndim >= 2 else 1
     numel_capacity = route_pack_numel_capacity(numel, topk=topk)
@@ -351,6 +407,17 @@ def pack_topk_routes_by_expert(
         dtype=torch.int32,
         device=topk_ids.device,
     )
+    write_output_expert_ids = output_expert_ids is not None
+    if output_expert_ids is None:
+        output_expert_ids = packed_route_count
+    else:
+        output_expert_ids = _workspace_slice(
+            output_expert_ids,
+            name="output_expert_ids",
+            elements=numel,
+            dtype=torch.int32,
+            device=topk_ids.device,
+        )
     expert_offsets = _workspace_slice(
         expert_offsets,
         name="expert_offsets",
@@ -363,11 +430,16 @@ def pack_topk_routes_by_expert(
         packed_route_indices.fill_(0)
         block_expert_ids.fill_(-1)
         packed_route_count.zero_()
+        if write_output_expert_ids:
+            output_expert_ids.fill_(-1)
         return packed_route_indices, block_expert_ids, packed_route_count
 
     block_e = _next_power_of_2(num_experts)
     sort_grid = (triton.cdiv(numel, _SORT_BLOCK_T),)
     expert_map_tensor = expert_map if expert_map is not None else topk_ids
+    output_expert_map_tensor = (
+        output_expert_map if output_expert_map is not None else topk_ids
+    )
 
     block_route_init = _next_power_of_2(max(max_packed_routes, 1))
     block_m = _next_power_of_2(max(max_route_blocks, 1))
@@ -391,6 +463,7 @@ def pack_topk_routes_by_expert(
             NUMEL_CAPACITY=numel_capacity,
             BLOCK_SIZE=int(block_size),
             NUM_EXPERTS=int(num_experts),
+            ROUTE_NUM_EXPERTS=route_num_experts,
             MAX_PACKED_ROUTES=max_packed_routes,
             MAX_ROUTE_BLOCKS=max_route_blocks,
             HAS_EXPERT_MAP=expert_map is not None,
@@ -422,6 +495,7 @@ def pack_topk_routes_by_expert(
                 expert_counts,
                 numel,
                 NUM_EXPERTS=int(num_experts),
+                ROUTE_NUM_EXPERTS=route_num_experts,
                 HAS_EXPERT_MAP=expert_map is not None,
                 BLOCK_T=_FAST_COUNT_BLOCK_T,
                 num_warps=4,
@@ -452,6 +526,7 @@ def pack_topk_routes_by_expert(
                 expert_counts,
                 numel,
                 NUM_EXPERTS=int(num_experts),
+                ROUTE_NUM_EXPERTS=route_num_experts,
                 HAS_EXPERT_MAP=expert_map is not None,
                 BLOCK_T=_FAST_COUNT_BLOCK_T,
                 num_warps=4,
@@ -475,6 +550,7 @@ def pack_topk_routes_by_expert(
                 NUMEL_CAPACITY=numel_capacity,
                 BLOCK_SIZE=int(block_size),
                 NUM_EXPERTS=int(num_experts),
+                ROUTE_NUM_EXPERTS=route_num_experts,
                 HAS_EXPERT_MAP=expert_map is not None,
                 BLOCK_E=block_e,
                 BLOCK_T=_COUNT_BLOCK_T,
@@ -495,11 +571,21 @@ def pack_topk_routes_by_expert(
     _pack_topk_routes_sort_kernel[sort_grid](
         topk_ids,
         expert_map_tensor,
+        output_expert_map_tensor,
         packed_route_indices,
+        output_expert_ids,
         expert_offsets,
         numel,
         NUM_EXPERTS=int(num_experts),
+        ROUTE_NUM_EXPERTS=route_num_experts,
+        OUTPUT_ROUTE_NUM_EXPERTS=(
+            int(output_expert_map.numel())
+            if output_expert_map is not None
+            else route_num_experts
+        ),
         HAS_EXPERT_MAP=expert_map is not None,
+        HAS_OUTPUT_EXPERT_MAP=output_expert_map is not None,
+        WRITE_OUTPUT_EXPERT_IDS=write_output_expert_ids,
         BLOCK_T=_SORT_BLOCK_T,
         num_warps=4,
     )
